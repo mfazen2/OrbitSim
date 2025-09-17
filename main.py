@@ -1,3 +1,5 @@
+import cmath
+import math
 import os
 os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "0"
 
@@ -39,10 +41,10 @@ scatter = scene.visuals.Markers(parent=view.scene, scaling='scene')
 #
 #
 # physics params
-n_bodies = 6400
+n_bodies = 10000
 n_alive = cp.array([n_bodies],dtype=cp.int32)
 soft = 1e-3
-timestep = 3000000
+timestep = 30
 #
 #
 #
@@ -57,12 +59,12 @@ G = 6.674e-11
 #apply large central object
 positions[0] = cp.array([0, 0, 0])
 velocities[0] = cp.array([0, 0, 0])
-masses = cp.random.rand(n_bodies).astype(cp.float32)*5
+masses = cp.random.rand(n_bodies).astype(cp.float32)
 masses[0] = 256
 
-radii = masses * 4
+radii = masses * 10
 radii[1:] = cp.log1p(masses[1:] * 100) * 7.5
-radii[0] = radii[0]*0.5
+radii[0] = radii[0]*0.25
 
 def initialize_orbits(positions, velocities, masses, central_index=0):
     central_mass = masses[central_index]
@@ -101,7 +103,7 @@ def corrector(coords, rads):
         xi, yi, zi = coords[i, 0], coords[i, 1], coords[i, 2]
         radius_i = rads[i]
         for j in range(n):
-            if i != j:
+            if i != j and j != 0:
                 dx = coords[j, 0] - xi
                 dy = coords[j, 1] - yi
                 dz = coords[j, 2] - zi
@@ -118,61 +120,68 @@ def corrector(coords, rads):
 
 
 
+
+from numba import float32
+
+
 @cuda.jit
-def n_body(coords, masses, accs, rads, live,n_live):
+def nbody_shared_mem_kernel(positions, velocities, accelerations, masses, n, softening, dt):
+    # Shared memory allocation for tile
+    TILE_SIZE = cuda.blockDim.x
+    s_pos = cuda.shared.array((128, 3), float32)
+    s_mass = cuda.shared.array(128, float32)  # adjust size to max block dim
+
     i = cuda.grid(1)
-    if i >= n_live[0]:
+    if i >= n:
         return
-    idx = live[i]
 
     ax, ay, az = 0.0, 0.0, 0.0
-    x_i,y_i,z_i = coords[idx,0], coords[idx,1], coords[idx,2]
-    m_i = masses[idx]
-    radius_i = rads[idx]
+    xi, yi, zi = positions[i, 0], positions[i, 1], positions[i, 2]
+    mi = masses[i]
 
-    for j in range(live.shape[0]):
-        jdx = live[j]
-        if idx == jdx:
-            continue
-        #compute dist
-        x_j,y_j,z_j = coords[jdx,0], coords[jdx,1], coords[jdx,2]
-        m_j = masses[jdx]
-        dx = x_j - x_i
-        dy = y_j - y_i
-        dz = z_j - z_i
+    # loop over tiles
+    for tile in range((n + TILE_SIZE - 1) // TILE_SIZE):
+        idx = tile * TILE_SIZE + cuda.threadIdx.x
+        # cooperative loading of tile to shared memory
+        if idx < n:
+            s_pos[cuda.threadIdx.x, 0] = positions[idx, 0]
+            s_pos[cuda.threadIdx.x, 1] = positions[idx, 1]
+            s_pos[cuda.threadIdx.x, 2] = positions[idx, 2]
+            s_mass[cuda.threadIdx.x] = masses[idx]
+        else:
+            s_pos[cuda.threadIdx.x, 0] = 0
+            s_pos[cuda.threadIdx.x, 1] = 0
+            s_pos[cuda.threadIdx.x, 2] = 0
+            s_mass[cuda.threadIdx.x] = 0
+        cuda.syncthreads()
 
-        sqr_dist = dx**2 + dy**2 + dz**2 + soft
-        if sqr_dist > 1e9: continue
-        radius_j = rads[jdx]
-        min_dist_sqr = (radius_i + radius_j) ** 2
-        if sqr_dist < min_dist_sqr:
-            sqr_dist = min_dist_sqr
+        # calculate interactions for this tile
+        for j in range(TILE_SIZE):
+            if tile * TILE_SIZE + j < n and i != tile * TILE_SIZE + j:
+                dx = s_pos[j, 0] - xi
+                dy = s_pos[j, 1] - yi
+                dz = s_pos[j, 2] - zi
+                distSqr = dx * dx + dy * dy + dz * dz + softening
+                inv_dist3 = float32(1.0) / (distSqr * math.sqrt(float32(distSqr)))
+                s = s_mass[j] * inv_dist3
+                ax += dx * s
+                ay += dy * s
+                az += dz * s
+        cuda.syncthreads()
 
-        inv_d = sqr_dist**(-0.5)
-        inv_d3 = inv_d**3
+    # store new accelerations, positions, and velocities
+    accelerations[i, 0] = float32(ax)
+    accelerations[i, 1] = float32(ay)
+    accelerations[i, 2] = float32(az)
 
-        s = G * m_j * inv_d3
+    velocities[i, 0] += ax * dt
+    velocities[i, 1] += ay * dt
+    velocities[i, 2] += az * dt
 
-        ax += dx * s
-        ay += dy * s
-        az += dz * s
+    positions[i, 0] += velocities[i, 0] * dt
+    positions[i, 1] += velocities[i, 1] * dt
+    positions[i, 2] += velocities[i, 2] * dt
 
-    accs[idx,0] = ax
-    accs[idx,1] = ay
-    accs[idx,2] = az
-
-@cuda.jit
-def integrate_kernel(coords, vels, accels, live, dt,n_live):
-    i = cuda.grid(1)
-    if i >= n_live[0]:
-        return
-    idx = live[i]
-    vels[idx, 0] += accels[idx, 0] * dt
-    vels[idx, 1] += accels[idx, 1] * dt
-    vels[idx, 2] += accels[idx, 2] * dt
-    coords[idx, 0] += vels[idx, 0] * dt
-    coords[idx, 1] += vels[idx, 1] * dt
-    coords[idx, 2] += vels[idx, 2] * dt
 
 @cuda.jit
 def collision_handler(coords, vels, accs, masses, rads, live,n_live,alive):
@@ -204,6 +213,7 @@ def collision_handler(coords, vels, accs, masses, rads, live,n_live,alive):
                     alive[jdx] = 0
                     cuda.atomic.sub(n_live, 0, 1)
                     print('should update')
+                    print(n_live[0])
                 break
 
 
@@ -249,7 +259,7 @@ accelerations = cp.zeros((n_bodies, 3), dtype=cp.float32)
 
 def update(event):
     view.camera.center = (positions[0, 0], positions[0, 1], positions[0, 2])
-    print(n_alive)
+    # print(positions[0, 0], positions[0, 1], positions[0, 2])
     #CUDA config
     live_index = cp.where(alive == 1)[0]
     if (len(live_index) == 0):
@@ -259,11 +269,15 @@ def update(event):
 
     with compute_stream:
         accelerations.fill(0)
-        n_body[blocks_per_grid, threads_per_block](positions, masses, accelerations, radii, live_index, n_alive)
-        integrate_kernel[blocks_per_grid, threads_per_block](positions, velocities, accelerations, live_index, timestep,
-                                                             n_alive)
-        collision_handler[blocks_per_grid, threads_per_block](positions, velocities, accelerations, masses, radii,
-                                                              live_index, n_alive, alive)
+        # n_body[blocks_per_grid, threads_per_block](positions, masses, accelerations, radii, live_index, n_alive)
+        # integrate_kernel[blocks_per_grid, threads_per_block](positions, velocities, accelerations, live_index, timestep,
+        #                                                      n_alive)
+
+        nbody_shared_mem_kernel[blocks_per_grid, threads_per_block](
+            positions, velocities, accelerations, masses, n_bodies, 1e-6, timestep
+        )
+        # collision_handler[blocks_per_grid, threads_per_block](positions, velocities, accelerations, masses, radii,
+        #                                                       live_index, n_alive, alive)
 
     #async optimizations
     compute_stream.synchronize()

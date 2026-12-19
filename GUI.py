@@ -10,7 +10,12 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtGui import QDoubleValidator
 
 from main import (
-    Simulation, SimulationRenderer, PRESET_NAMES, SPAWN_SHAPES,
+    Simulation,
+    SimulationRenderer,
+    PRESET_NAMES,
+    SPAWN_SHAPES,
+    DEFAULT_PRESIM_STEPS,
+    DEFAULT_PRESIM_SUBSTEPS,
 )
 
 
@@ -125,6 +130,55 @@ class SimulationControlUI(QWidget):
         scenario_layout.addRow(self.load_scenario_button)
         scenario_group.setLayout(scenario_layout)
         layout.addWidget(scenario_group)
+
+        # --- High-accuracy pre-simulation ---
+        presim_group = QGroupBox("Pre-Simulation (High Accuracy)")
+        presim_layout = QVBoxLayout()
+        presim_form = QFormLayout()
+
+        self.presim_checkbox = QCheckBox(
+            "Pre-simulate scenario on load/reset"
+        )
+        self.presim_checkbox.setToolTip(
+            "Advance loaded/reset systems with a finer internal timestep "
+            "before the interactive simulation begins"
+        )
+        self.presim_checkbox.toggled.connect(self._on_presim_toggled)
+
+        self.presim_steps_spin = QSpinBox()
+        self.presim_steps_spin.setRange(1, 100000)
+        self.presim_steps_spin.setValue(DEFAULT_PRESIM_STEPS)
+        self.presim_steps_spin.setSuffix(" steps")
+        self.presim_steps_spin.setToolTip(
+            "Number of logical timesteps to pre-simulate"
+        )
+        self.presim_steps_spin.valueChanged.connect(
+            self._on_presim_steps_changed
+        )
+
+        self.presim_substeps_spin = QSpinBox()
+        self.presim_substeps_spin.setRange(1, 128)
+        self.presim_substeps_spin.setValue(DEFAULT_PRESIM_SUBSTEPS)
+        self.presim_substeps_spin.setSuffix("x substeps")
+        self.presim_substeps_spin.setToolTip(
+            "Internal substeps per timestep (higher = more accurate)"
+        )
+        self.presim_substeps_spin.valueChanged.connect(
+            self._on_presim_substeps_changed
+        )
+
+        self.presim_now_button = QPushButton("Pre-Simulate Current")
+        self.presim_now_button.clicked.connect(self._pre_simulate_now)
+
+        presim_form.addRow(self.presim_checkbox)
+        presim_form.addRow(QLabel("Pre-sim Steps:"), self.presim_steps_spin)
+        presim_form.addRow(
+            QLabel("Accuracy Substeps:"), self.presim_substeps_spin
+        )
+        presim_layout.addLayout(presim_form)
+        presim_layout.addWidget(self.presim_now_button)
+        presim_group.setLayout(presim_layout)
+        layout.addWidget(presim_group)
 
         # --- Insert objects ---
         insert_group = QGroupBox("Insert Objects")
@@ -323,6 +377,33 @@ class SimulationControlUI(QWidget):
         self.collision_checkbox.setChecked(bool(self.sim.collision_enabled))
         self.collision_checkbox.blockSignals(False)
 
+        self.presim_checkbox.blockSignals(True)
+        self.presim_checkbox.setChecked(
+            bool(getattr(self.sim, "pre_simulate_enabled", False))
+        )
+        self.presim_checkbox.blockSignals(False)
+
+        self.presim_steps_spin.blockSignals(True)
+        self.presim_steps_spin.setValue(
+            max(1, int(getattr(self.sim, "pre_simulate_steps", DEFAULT_PRESIM_STEPS)))
+        )
+        self.presim_steps_spin.blockSignals(False)
+
+        self.presim_substeps_spin.blockSignals(True)
+        self.presim_substeps_spin.setValue(
+            max(
+                1,
+                int(
+                    getattr(
+                        self.sim,
+                        "pre_simulate_substeps",
+                        DEFAULT_PRESIM_SUBSTEPS,
+                    )
+                ),
+            )
+        )
+        self.presim_substeps_spin.blockSignals(False)
+
         self.pause_button.setText(
             "Resume" if (self.renderer and self.renderer.paused) else "Pause"
         )
@@ -362,6 +443,42 @@ class SimulationControlUI(QWidget):
         self._last_action = f"Close-approach damping set to {value:g}."
         self._update_status()
 
+    def _on_presim_toggled(self, checked):
+        self.sim.pre_simulate_enabled = bool(checked)
+        self._last_action = (
+            "High-accuracy pre-simulation enabled."
+            if checked
+            else "High-accuracy pre-simulation disabled."
+        )
+        self._update_status()
+
+    def _on_presim_steps_changed(self, value):
+        self.sim.pre_simulate_steps = max(1, int(value))
+        self._last_action = f"Pre-simulation steps set to {int(value)}."
+        self._update_status()
+
+    def _on_presim_substeps_changed(self, value):
+        self.sim.pre_simulate_substeps = max(1, int(value))
+        self._last_action = f"Pre-simulation substeps set to {int(value)}x."
+        self._update_status()
+
+    def _pre_simulate_now(self):
+        try:
+            steps = int(self.presim_steps_spin.value())
+            substeps = int(self.presim_substeps_spin.value())
+            self.sim.pre_simulate(steps=steps, substeps=substeps)
+        except Exception as e:
+            QMessageBox.critical(self, "Pre-Simulation Error", str(e))
+            return
+        if self.renderer is not None:
+            self.renderer.on_simulation_reset()
+        self._sync_controls_from_sim()
+        self._last_action = (
+            f"Pre-simulated {steps} steps at {substeps}x substeps "
+            f"(dt={self.sim.timestep / substeps:g})."
+        )
+        self._update_status()
+
     def _on_time_scale_changed(self, value):
         if self.renderer is not None:
             self.renderer.set_time_scale(float(value))
@@ -397,6 +514,11 @@ class SimulationControlUI(QWidget):
             if self.sim.current_preset
             else "Simulation reset."
         )
+        if self.sim.pre_simulate_enabled and self.sim.pre_simulate_steps > 0:
+            self._last_action += (
+                f" Pre-simulated {self.sim.pre_simulate_steps} steps at "
+                f"{self.sim.pre_simulate_substeps}x substeps."
+            )
         self._update_status()
 
     def _on_collision_toggled(self, checked):
@@ -418,6 +540,11 @@ class SimulationControlUI(QWidget):
             self.renderer.on_simulation_reset()
         self._sync_controls_from_sim()
         self._last_action = f"Loaded scenario '{name}'."
+        if self.sim.pre_simulate_enabled and self.sim.pre_simulate_steps > 0:
+            self._last_action += (
+                f" Pre-simulated {self.sim.pre_simulate_steps} steps at "
+                f"{self.sim.pre_simulate_substeps}x substeps."
+            )
         self._update_status()
 
     # -- insertion ----------------------------------------------------------

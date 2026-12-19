@@ -31,6 +31,8 @@ MASSIVE_MASS_THRESHOLD = 10.0
 MIN_BODY_PIXELS = 3.0
 MAX_SUBSTEPS = 8
 TRAIL_LENGTH = 500
+DEFAULT_PRESIM_STEPS = 100
+DEFAULT_PRESIM_SUBSTEPS = 8
 SPAWN_SHAPES = ("Shell", "Sphere", "Disk", "Ring")
 PRESET_NAMES = (
     "Solar-like System",
@@ -262,21 +264,32 @@ def nbody_shared_mem_kernel(
     grav_const,
     smoothing_len,
     damping_rate,
+    damping_dt,
+    final_kick_dt,
 ):
     """Compute tiled gravitational accelerations with close-approach damping.
 
     ``smoothing_len`` adds a gravitational softening length so extremely close
     encounters do not produce unbounded accelerations. Within twice that
-    length, a momentum-conserving pairwise velocity drag damps relative motion
-    so tight slingshots are less likely to eject bodies.
+    length, a momentum-conserving pairwise velocity impulse damps relative
+    motion so tight slingshots are less likely to eject bodies.
+
+    The damping impulse uses the analytic exponential decay factor
+    ``1 - exp(-k * dt)`` for the pairwise relative velocity. This makes the
+    drag timestep-independent and unconditionally stable even at very large
+    timesteps, unlike an explicit drag acceleration which reverses the
+    relative velocity (and injects energy) once ``dt * k > 2``.
+
+    If ``final_kick_dt`` is non-zero the kernel also performs the second half
+    ``v += final_kick_dt * a`` kick of a velocity-Verlet step, allowing the
+    force evaluation and final kick to share one pass over all pairs.
     """
     s_pos = cuda.shared.array((128, 3), float32)
     s_vel = cuda.shared.array((128, 3), float32)
     s_mass = cuda.shared.array(128, float32)
 
     i = cuda.grid(1)
-    if i >= n:
-        return
+    active = i < n
 
     tx = cuda.threadIdx.x
     tile_size = cuda.blockDim.x
@@ -285,8 +298,11 @@ def nbody_shared_mem_kernel(
     smooth_sq = soft_sq + smooth_len * smooth_len
     g = float32(grav_const)
     damp_rate = float32(damping_rate)
+    damp_dt = float32(damping_dt)
+    kick_dt = float32(final_kick_dt)
     damp_radius = float32(2.0) * smooth_len
     damp_sq = damp_radius * damp_radius
+    has_damping = damp_rate > 0 and damp_dt > 0 and damp_radius > 0
     if damp_radius > 0:
         inv_damp_radius = float32(1.0) / damp_radius
     else:
@@ -295,13 +311,24 @@ def nbody_shared_mem_kernel(
     ax = float32(0.0)
     ay = float32(0.0)
     az = float32(0.0)
-    xi = positions[i, 0]
-    yi = positions[i, 1]
-    zi = positions[i, 2]
-    vxi = velocities[i, 0]
-    vyi = velocities[i, 1]
-    vzi = velocities[i, 2]
-    mi = masses[i]
+    dvx = float32(0.0)
+    dvy = float32(0.0)
+    dvz = float32(0.0)
+    xi = float32(0.0)
+    yi = float32(0.0)
+    zi = float32(0.0)
+    vxi = float32(0.0)
+    vyi = float32(0.0)
+    vzi = float32(0.0)
+    mi = float32(0.0)
+    if active:
+        xi = positions[i, 0]
+        yi = positions[i, 1]
+        zi = positions[i, 2]
+        vxi = velocities[i, 0]
+        vyi = velocities[i, 1]
+        vzi = velocities[i, 2]
+        mi = masses[i]
 
     for tile in range((n + tile_size - 1) // tile_size):
         idx = tile * tile_size + tx
@@ -323,58 +350,63 @@ def nbody_shared_mem_kernel(
             s_mass[tx] = float32(0.0)
         cuda.syncthreads()
 
-        for j in range(tile_size):
-            jdx = tile * tile_size + j
-            if jdx < n and jdx != i:
-                dx = s_pos[j, 0] - xi
-                dy = s_pos[j, 1] - yi
-                dz = s_pos[j, 2] - zi
-                raw_dist_sqr = dx * dx + dy * dy + dz * dz
-                dist_sqr = raw_dist_sqr + smooth_sq
-                inv_dist = float32(1.0) / math.sqrt(dist_sqr)
-                s = g * s_mass[j] * inv_dist * inv_dist * inv_dist
-                ax += dx * s
-                ay += dy * s
-                az += dz * s
+        if active:
+            for j in range(tile_size):
+                jdx = tile * tile_size + j
+                if jdx < n and jdx != i:
+                    dx = s_pos[j, 0] - xi
+                    dy = s_pos[j, 1] - yi
+                    dz = s_pos[j, 2] - zi
+                    raw_dist_sqr = dx * dx + dy * dy + dz * dz
+                    dist_sqr = raw_dist_sqr + smooth_sq
+                    inv_dist = float32(1.0) / math.sqrt(dist_sqr)
+                    s = g * s_mass[j] * inv_dist * inv_dist * inv_dist
+                    ax += dx * s
+                    ay += dy * s
+                    az += dz * s
 
-                if (
-                    damp_rate > 0
-                    and damp_radius > 0
-                    and raw_dist_sqr < damp_sq
-                ):
-                    raw_dist = math.sqrt(raw_dist_sqr)
-                    closeness = float32(1.0) - raw_dist * inv_damp_radius
-                    if closeness > 0:
-                        mj = s_mass[j]
-                        weight = (
-                            damp_rate
-                            * closeness
-                            * closeness
-                            * (mj / (mi + mj + float32(1e-20)))
+                    if has_damping and raw_dist_sqr < damp_sq:
+                        raw_dist = math.sqrt(raw_dist_sqr)
+                        closeness = (
+                            float32(1.0) - raw_dist * inv_damp_radius
                         )
-                        # Pairwise drag conserves momentum and damps relative
-                        # motion only during close encounters.
-                        ax -= weight * (vxi - s_vel[j, 0])
-                        ay -= weight * (vyi - s_vel[j, 1])
-                        az -= weight * (vzi - s_vel[j, 2])
+                        if closeness > 0:
+                            mj = s_mass[j]
+                            k = damp_rate * closeness * closeness
+                            # Exponential decay of the pairwise relative
+                            # velocity over this timestep (exact for one pair,
+                            # momentum-conserving and stable for any dt).
+                            alpha = float32(1.0) - math.exp(-k * damp_dt)
+                            weight = alpha * (
+                                mj / (mi + mj + float32(1e-20))
+                            )
+                            dvx -= weight * (vxi - s_vel[j, 0])
+                            dvy -= weight * (vyi - s_vel[j, 1])
+                            dvz -= weight * (vzi - s_vel[j, 2])
         cuda.syncthreads()
 
-    accelerations[i, 0] = ax
-    accelerations[i, 1] = ay
-    accelerations[i, 2] = az
+    if active:
+        accelerations[i, 0] = ax
+        accelerations[i, 1] = ay
+        accelerations[i, 2] = az
+        if kick_dt != 0:
+            velocities[i, 0] = vxi + kick_dt * ax + dvx
+            velocities[i, 1] = vyi + kick_dt * ay + dvy
+            velocities[i, 2] = vzi + kick_dt * az + dvz
 
 
 @cuda.jit
 def integrate_kernel(positions, velocities, accelerations, n, dt):
-    """Semi-implicit Euler integration in a separate kernel."""
+    """Kick-drift half of a velocity-Verlet (leapfrog) step."""
     i = cuda.grid(1)
     if i >= n:
         return
 
     step_dt = float32(dt)
-    vx = velocities[i, 0] + accelerations[i, 0] * step_dt
-    vy = velocities[i, 1] + accelerations[i, 1] * step_dt
-    vz = velocities[i, 2] + accelerations[i, 2] * step_dt
+    half_dt = step_dt * float32(0.5)
+    vx = velocities[i, 0] + accelerations[i, 0] * half_dt
+    vy = velocities[i, 1] + accelerations[i, 1] * half_dt
+    vz = velocities[i, 2] + accelerations[i, 2] * half_dt
 
     velocities[i, 0] = vx
     velocities[i, 1] = vy
@@ -400,6 +432,9 @@ class Simulation:
         init_orbits=True,
         close_smoothing=25.0,
         close_damping=0.01,
+        pre_simulate=False,
+        pre_simulate_steps=DEFAULT_PRESIM_STEPS,
+        pre_simulate_substeps=DEFAULT_PRESIM_SUBSTEPS,
     ):
         n_bodies = int(n_bodies)
         if n_bodies < 1:
@@ -411,6 +446,9 @@ class Simulation:
         self.softening_sq = self.soft * self.soft
         self.close_smoothing = max(0.0, float(close_smoothing))
         self.close_damping = max(0.0, float(close_damping))
+        self.pre_simulate_enabled = bool(pre_simulate)
+        self.pre_simulate_steps = max(0, int(pre_simulate_steps))
+        self.pre_simulate_substeps = max(1, int(pre_simulate_substeps))
         self.central_index = 0
 
         # compute_stream is intentionally a blocking stream so work launched on
@@ -426,6 +464,8 @@ class Simulation:
         self.current_preset = None
         self._collision_buffers = None
         self._collision_pinned = None
+        self._accel_valid = False
+        self._accel_force_key = None
 
         self._set_random_state(n_bodies, init_orbits=init_orbits)
 
@@ -483,6 +523,8 @@ class Simulation:
 
         self._collision_buffers = None
         self._collision_pinned = None
+        self._accel_valid = False
+        self._accel_force_key = None
 
         if run_corrector:
             threads = 64
@@ -517,6 +559,8 @@ class Simulation:
             init_orbits=init_orbits,
             run_corrector=True,
         )
+        if self.pre_simulate_enabled and self.pre_simulate_steps > 0:
+            self.pre_simulate()
 
     def reset(self):
         if self.current_preset is not None:
@@ -717,28 +761,109 @@ class Simulation:
         self.current_preset = name
         if name == "Collision Test":
             self.collision_enabled = True
+        if self.pre_simulate_enabled and self.pre_simulate_steps > 0:
+            self.pre_simulate()
 
     # -- stepping -----------------------------------------------------------
-    def step(self):
-        n = self.positions.shape[0]
+    def _force_key(self):
+        return (
+            float(self.G),
+            float(self.softening_sq),
+            float(self.close_smoothing),
+        )
+
+    def _launch_force_kernel(
+        self, n, blocks, damping_dt=0.0, final_kick_dt=0.0
+    ):
+        nbody_shared_mem_kernel[blocks, BLOCK_SIZE](
+            self.positions,
+            self.velocities,
+            self.accelerations,
+            self.masses,
+            n,
+            self.softening_sq,
+            self.G,
+            self.close_smoothing,
+            self.close_damping,
+            damping_dt,
+            final_kick_dt,
+        )
+
+    def _ensure_accelerations(self, n, blocks):
+        key = self._force_key()
+        if not self._accel_valid or self._accel_force_key != key:
+            # Initial pass only evaluates gravity at the current positions.
+            self._launch_force_kernel(n, blocks, 0.0, 0.0)
+            self._accel_valid = True
+            self._accel_force_key = key
+
+    def _advance(self, dt, resolve_collisions=True):
+        """Advance one velocity-Verlet step with the supplied timestep."""
+        dt = float(dt)
+        if dt <= 0.0:
+            return
+        n = int(self.positions.shape[0])
         blocks = (n + BLOCK_SIZE - 1) // BLOCK_SIZE
+        key = self._force_key()
         with self.compute_stream:
-            nbody_shared_mem_kernel[blocks, BLOCK_SIZE](
+            self._ensure_accelerations(n, blocks)
+            # Kick-drift: v_half = v + 0.5*dt*a, x_new = x + dt*v_half.
+            integrate_kernel[blocks, BLOCK_SIZE](
                 self.positions,
                 self.velocities,
                 self.accelerations,
-                self.masses,
                 n,
-                self.softening_sq,
-                self.G,
-                self.close_smoothing,
-                self.close_damping,
+                dt,
             )
-            integrate_kernel[blocks, BLOCK_SIZE](
-                self.positions, self.velocities, self.accelerations, n, self.timestep
+            # Force at x_new, apply close-approach damping impulse, and perform
+            # the final velocity kick (v_new = v_half + 0.5*dt*a_new + drag).
+            self._launch_force_kernel(
+                n, blocks, damping_dt=dt, final_kick_dt=0.5 * dt
             )
-        if self.collision_enabled:
+            self._accel_valid = True
+            self._accel_force_key = key
+        if resolve_collisions and self.collision_enabled:
             self._resolve_collisions()
+
+    def step(self):
+        self._advance(self.timestep, resolve_collisions=True)
+
+    def pre_simulate(
+        self, steps=None, substeps=None, timestep=None, synchronize=True
+    ):
+        """Advance the current system with a finer internal timestep.
+
+        ``steps`` logical steps are simulated at the current (or supplied)
+        ``timestep``, with each step split into ``substeps`` internal steps for
+        higher accuracy. The simulation's configured timestep is not changed.
+        """
+        if steps is None:
+            steps = self.pre_simulate_steps
+        if substeps is None:
+            substeps = self.pre_simulate_substeps
+        if timestep is None:
+            timestep = self.timestep
+        steps = max(0, int(steps))
+        substeps = max(1, int(substeps))
+        timestep = float(timestep)
+        if steps == 0 or timestep <= 0.0:
+            return
+
+        sub_dt = timestep / substeps
+        for _ in range(steps):
+            for _ in range(substeps):
+                self._advance(sub_dt, resolve_collisions=True)
+        if synchronize:
+            self.compute_stream.synchronize()
+
+    def pre_simulate_current(self, steps=None, substeps=None, timestep=None):
+        """Public alias for running a high-accuracy pre-simulation now."""
+        self.pre_simulate(
+            steps=steps,
+            substeps=substeps,
+            timestep=timestep,
+            synchronize=True,
+        )
 
     # -- collision merging (CPU spatial hash) -------------------------------
     def _ensure_collision_buffers(self, n):
@@ -796,6 +921,7 @@ class Simulation:
         self.merge_count += merges
         self.n_alive[0] = self.alive_count
         self.static_version += 1
+        self._accel_valid = False
 
     @staticmethod
     def _merge_collisions_cpu(pos, vel, mass, rad, alive):
@@ -1025,6 +1151,8 @@ class Simulation:
         self.accelerations = cp.zeros((n_total, 3), dtype=cp.float32)
         self._collision_buffers = None
         self._collision_pinned = None
+        self._accel_valid = False
+        self._accel_force_key = None
 
         # Resolve overlaps only for newly inserted bodies.
         threads = 64
